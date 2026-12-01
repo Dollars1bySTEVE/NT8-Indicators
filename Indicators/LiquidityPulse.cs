@@ -984,12 +984,20 @@ namespace NinjaTrader.NinjaScript.Indicators
         {
             if (State != State.Realtime)
                 return;
+            TriggerCustomEvent(OnFeedRefresh, 0, null);
+        }
+
+        private void OnFeedRefresh(object state)
+        {
+            if (State != State.Realtime)
+                return;
             // Live feeds advance the event clock by elapsed wall time so grace expiry and
             // maintenance/early-close boundaries are handled without new events; Playback stays on event time.
             if (Connection.PlaybackConnection == null && Interlocked.Read(ref eventTimeBinary) != 0)
             {
                 lock (bookLock)
-                    RunDetectionLocked(AdvanceClockLocked(TimerNow()), false);
+                    if (State == State.Realtime)
+                        RunDetectionLocked(AdvanceClockLocked(TimerNow()), false);
             }
             ThrottledForceRefresh();
         }
@@ -998,9 +1006,14 @@ namespace NinjaTrader.NinjaScript.Indicators
         {
             if (State != State.Realtime)
                 return;
+            TriggerCustomEvent(OnTrailingDetectionEvent, 0, null);
+        }
+
+        private void OnTrailingDetectionEvent(object state)
+        {
             lock (bookLock)
             {
-                if (!pendingDetection)
+                if (State != State.Realtime || !pendingDetection)
                     return;
                 RunDetectionLocked(AdvanceClockLocked(TimerNow()), true);
             }

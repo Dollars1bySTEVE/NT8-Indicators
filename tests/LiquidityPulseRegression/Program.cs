@@ -26,7 +26,8 @@ var names = new HashSet<string>
     "ExpireInteractionDeparturesLocked", "InteractionBookIssueLocked",
     "UpdateInteractionBookQualityLocked", "InteractionOverlapsQuoteEpisode", "TrackInteractionQuoteValidityLocked",
     "EndInteractionBookObservationsLocked",
-    "ExpireInteractionObservationsLocked", "InteractionPendingLimit", "LogSnapshotLocked", "TopWallsText"
+    "ExpireInteractionObservationsLocked", "InteractionPendingLimit", "LogSnapshotLocked", "TopWallsText",
+    "OnFeedRefreshTimer", "OnFeedRefresh", "OnTrailingDetection", "OnTrailingDetectionEvent"
 };
 var members = indicator.Members.Where(m => names.Contains(m switch
 {
@@ -67,6 +68,7 @@ class MasterInstrument
     public double RoundToTickSize(double value) { return Math.Round(value / TickSize) * TickSize; }
 }
 class InstrumentStub { public MasterInstrument MasterInstrument = new MasterInstrument(); }
+static class Connection { public static object PlaybackConnection; }
 class IndicatorStub
 {
     protected virtual void OnMarketData(MarketDataEventArgs e) {}
@@ -117,12 +119,16 @@ class LiquidityPulse : IndicatorStub
     List<ResidualZone> residualZones = new List<ResidualZone>();
     List<EventMarker> eventMarkers = new List<EventMarker>();
     List<WallFade> wallFades = new List<WallFade>();
-    int detectionCalls, processCalls, throughCalls, neutralCalls;
+    int detectionCalls, processCalls, throughCalls, neutralCalls, refreshCalls;
+    long eventTimeBinary;
+    Action<object> queuedEvent;
+    int queuedSeries = -1;
     List<string> logs = new List<string>();
     List<string> details = new List<string>();
     List<DateTime> logTimes = new List<DateTime>();
     void SetEventTime(DateTime time, bool depth) { clock = time; }
     DateTime FeedNow() { return clock; }
+    DateTime TimerNow() { return clock; }
     bool CrossedSessionCloseLocked(DateTime previous, DateTime time) { return crossClose; }
     void ClearRecentTradesLocked() {}
     SessionPhase GetSessionPhase(DateTime time) { return phase; }
@@ -130,7 +136,9 @@ class LiquidityPulse : IndicatorStub
     bool IsBookStale() { return stale; }
     bool IsDepthOlderThan(double seconds) { return depthAgeSeconds > seconds; }
     void RunDetectionLocked(DateTime time, bool force) { detectionCalls++; }
-    void ThrottledForceRefresh() {}
+    void ThrottledForceRefresh() { refreshCalls++; }
+    void TriggerCustomEvent(Action<object> callback, int series, object state)
+    { queuedEvent = callback; queuedSeries = series; }
     void RecordTradeThroughLocked(double price) { throughCalls++; }
     void UpdateResidualZoneTradesLocked(DateTime time, double price, double volume, int side) {}
     void ProcessTradeLocked(DateTime time, double price, double volume, int side)
@@ -159,6 +167,31 @@ class LiquidityPulse : IndicatorStub
     {
         DateTime now = new DateTime(2026, 10, 29, 22, 0, 0);
         var lp = new LiquidityPulse();
+        lp.clock = now; lp.eventTimeBinary = 1;
+        lp.OnFeedRefreshTimer(null);
+        Check(lp.queuedEvent != null && lp.queuedSeries == 0 && lp.detectionCalls == 0,
+            "Feed timer must dispatch to the primary series before touching detection");
+        lp.queuedEvent(null);
+        Check(lp.detectionCalls == 1 && lp.refreshCalls == 1,
+            "Synchronized feed refresh runs detection and redraw");
+        lp = new LiquidityPulse { clock = now, pendingDetection = true };
+        lp.OnTrailingDetection(null);
+        Check(lp.queuedEvent != null && lp.queuedSeries == 0 && lp.detectionCalls == 0,
+            "Trailing timer must dispatch to the primary series before detection");
+        lp.queuedEvent(null);
+        Check(lp.detectionCalls == 1 && lp.refreshCalls == 1,
+            "Synchronized trailing event runs pending detection");
+        lp.State = State.Terminated;
+        lp.queuedEvent(null);
+        Check(lp.detectionCalls == 1 && lp.refreshCalls == 1,
+            "A queued trailing event must not run after termination");
+        lp = new LiquidityPulse { clock = now, eventTimeBinary = 1 };
+        lp.OnFeedRefreshTimer(null);
+        lp.State = State.Terminated;
+        lp.queuedEvent(null);
+        Check(lp.detectionCalls == 0 && lp.refreshCalls == 0,
+            "A queued feed event must not run after termination");
+        lp = new LiquidityPulse();
         var print = new MarketDataEventArgs { Time = now, MarketDataType = MarketDataType.Last,
             Price = 100.25, Bid = 100, Ask = 100.25, Volume = 25 };
         for (int series = 0; series < 3; series++)
