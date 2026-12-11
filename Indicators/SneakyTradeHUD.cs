@@ -94,12 +94,12 @@ using NinjaTrader.Gui.Tools;
 using NinjaTrader.NinjaScript;
 #endregion
 
-public enum SneakyHudCorner { TopLeft, TopRight, BottomLeft, BottomRight }
-public enum SneakyHudOpposite { Ignore, Close, Reverse }
-public enum SneakyHudTrail { FixedDistance, Atr, BarLowHigh, Chandelier, Ema, PercentOfProfit, Step }
-
 namespace NinjaTrader.NinjaScript.Indicators
 {
+    public enum SneakyHudCorner { TopLeft, TopRight, BottomLeft, BottomRight }
+    public enum SneakyHudOpposite { Ignore, Close, Reverse }
+    public enum SneakyHudTrail { FixedDistance, Atr, BarLowHigh, Chandelier, Ema, PercentOfProfit, Step }
+
     public class SneakyTradeHUD : Indicator
     {
         private const string OrdTag = "SnkHud_";
