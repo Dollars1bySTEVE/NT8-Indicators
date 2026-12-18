@@ -27,7 +27,10 @@ var names = new HashSet<string>
     "UpdateInteractionBookQualityLocked", "InteractionOverlapsQuoteEpisode", "TrackInteractionQuoteValidityLocked",
     "EndInteractionBookObservationsLocked",
     "ExpireInteractionObservationsLocked", "InteractionPendingLimit", "LogSnapshotLocked", "TopWallsText",
-    "OnFeedRefreshTimer", "OnFeedRefresh", "OnTrailingDetection", "OnTrailingDetectionEvent"
+    "OnFeedRefreshTimer", "OnFeedRefresh", "OnTrailingDetection", "OnTrailingDetectionEvent",
+    "UpdateReferenceLevelsAndProfiles", "AddProfileVolume", "RemoveProfileVolume", "ComputeValueArea",
+    "GetWeekStart", "rthCumPv", "rthCumVol", "rthAnchorDate", "developingBarInRth", "currentSessionVwap",
+    "sessionVwapModeSeries", "RthVwapStart", "RthVwapEnd"
 };
 var members = indicator.Members.Where(m => names.Contains(m switch
 {
@@ -69,6 +72,12 @@ class MasterInstrument
 }
 class InstrumentStub { public MasterInstrument MasterInstrument = new MasterInstrument(); }
 static class Connection { public static object PlaybackConnection; }
+class Series<T>
+{
+    public T Last;
+    public T this[int barsAgo] { get { return Last; } set { Last = value; } }
+}
+class BarsStub { public bool IsFirstBarOfSession; }
 class IndicatorStub
 {
     protected virtual void OnMarketData(MarketDataEventArgs e) {}
@@ -148,6 +157,34 @@ class LiquidityPulse : IndicatorStub
         // With the session log enabled, honor the indicator's real enqueue guard.
         if (EnableSessionLog && !SessionLogAcceptsLocked()) return;
         logs.Add(kind); details.Add(detail); logTimes.Add(time);
+    }
+    // Primary-bar inputs for the reference/profile/VWAP update path.
+    static readonly TimeZoneInfo EasternTz = TimeZoneInfo.Local;
+    DateTime[] Time = new DateTime[1];
+    double[] Open = new double[1], High = new double[1], Low = new double[1], Close = new double[1], Volume = new double[1];
+    int CurrentBar = -1, ValueAreaPercent = 70;
+    bool IsFirstTickOfBar;
+    BarsStub Bars = new BarsStub();
+    DateTime currentDayDate = DateTime.MinValue, currentWeekStart = DateTime.MinValue;
+    int lastSessionBarIndex = -1, developingBarIndex = -1;
+    double currentDayOpen, currentDayHigh, currentDayLow, priorDayOpen, priorDayHigh, priorDayLow;
+    double currentWeekOpen, currentWeekHigh, currentWeekLow, priorWeekOpen, priorWeekHigh, priorWeekLow;
+    double currentSessionOpen, currentSessionHigh, currentSessionLow, priorSessionOpen, priorSessionHigh, priorSessionLow;
+    double sessionCumPv, sessionCumVol, weeklyCumPv, weeklyCumVol;
+    double developingBarPv, developingBarVolume, developingBarBucketPrice = double.NaN;
+    SortedDictionary<double, double> sessionProfile = new SortedDictionary<double, double>();
+    SortedDictionary<double, double> weeklyProfile = new SortedDictionary<double, double>();
+    double sessionPoc, sessionVah, sessionVal, weeklyPoc, weeklyVah, weeklyVal;
+    Series<double> sessionVwapSeries = new Series<double>(), weeklyVwapSeries = new Series<double>();
+    void PrimaryTick(DateTime time, double price, double volume, bool newBar, bool firstOfSession)
+    {
+        if (newBar) CurrentBar++;
+        IsFirstTickOfBar = newBar;
+        Bars.IsFirstBarOfSession = firstOfSession;
+        Time[0] = time;
+        Open[0] = High[0] = Low[0] = Close[0] = price;
+        Volume[0] = volume;
+        UpdateReferenceLevelsAndProfiles();
     }
     static int assertions;
     static void Check(bool value, string message)
@@ -862,6 +899,29 @@ class LiquidityPulse : IndicatorStub
             Price = 100, Bid = 99.75, Ask = 100, Volume = 25 });
         Check(lp.interactions[0].BuyVolume == 0 && lp.interactionSequence == 1,
             "Secondary callbacks cannot add interaction trades or new episodes");
+
+        // Session VWAP follows the ETH session overnight and an RTH-only anchor from 9:30 to 16:00 ET.
+        lp = new LiquidityPulse { sessionVwapModeSeries = new Series<int>() };
+        DateTime day = new DateTime(2026, 12, 15);
+        lp.PrimaryTick(day.AddHours(18).AddMinutes(1), 100, 10, true, true);
+        lp.PrimaryTick(day.AddDays(1).AddHours(9).AddMinutes(30), 100, 10, true, false);
+        Check(lp.sessionVwapModeSeries[0] == 0 && lp.sessionVwapSeries[0] == 100,
+            "The bar closing at 9:30 ET still belongs to the ETH session VWAP");
+        lp.PrimaryTick(day.AddDays(1).AddHours(9).AddMinutes(31), 200, 5, true, false);
+        lp.PrimaryTick(day.AddDays(1).AddHours(9).AddMinutes(31), 200, 10, false, false);
+        Check(lp.sessionVwapModeSeries[0] == 1 && lp.sessionVwapSeries[0] == 200
+            && lp.rthCumVol == 10 && lp.sessionCumVol == 30,
+            "RTH VWAP starts at 9:30 without overnight volume or developing-bar double counting");
+        lp.PrimaryTick(day.AddDays(1).AddHours(16), 300, 10, true, false);
+        Check(lp.sessionVwapModeSeries[0] == 1 && lp.sessionVwapSeries[0] == 250,
+            "The bar closing at 16:00 ET is the last RTH VWAP bar");
+        lp.PrimaryTick(day.AddDays(1).AddHours(16).AddMinutes(1), 100, 10, true, false);
+        Check(lp.sessionVwapModeSeries[0] == 0 && lp.sessionVwapSeries[0] == 160,
+            "After 16:00 ET the line returns to the full ETH session VWAP");
+        lp.PrimaryTick(day.AddDays(1).AddHours(18).AddMinutes(1), 400, 10, true, true);
+        lp.PrimaryTick(day.AddDays(2).AddHours(9).AddMinutes(31), 500, 10, true, false);
+        Check(lp.sessionVwapModeSeries[0] == 1 && lp.sessionVwapSeries[0] == 500,
+            "Each trading day starts a fresh RTH VWAP");
         Console.WriteLine(assertions + " behavioral assertions passed.");
     }
 }
