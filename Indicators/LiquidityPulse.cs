@@ -752,7 +752,10 @@ namespace NinjaTrader.NinjaScript.Indicators
             double bucketPrice = Instrument.MasterInstrument.RoundToTickSize(typicalPrice);
             double barPv = typicalPrice * barVolume;
             // Bars are stamped at their close, so the first RTH bar ends after 9:30 ET.
-            DateTime barEt = TimeZoneInfo.ConvertTime(barTime, TimeZoneInfo.Local, EasternTz);
+            TimeZoneInfo sourceZone = NinjaTrader.Core.Globals.GeneralOptions != null
+                ? NinjaTrader.Core.Globals.GeneralOptions.TimeZoneInfo : null;
+            DateTime barEt = TimeZoneInfo.ConvertTime(DateTime.SpecifyKind(barTime, DateTimeKind.Unspecified),
+                sourceZone ?? TimeZoneInfo.Local, EasternTz);
             bool barInRth = barEt.DayOfWeek != DayOfWeek.Saturday && barEt.DayOfWeek != DayOfWeek.Sunday
                 && barEt.TimeOfDay > RthVwapStart && barEt.TimeOfDay <= RthVwapEnd;
             if (CurrentBar != developingBarIndex)
@@ -760,12 +763,6 @@ namespace NinjaTrader.NinjaScript.Indicators
                 developingBarIndex = CurrentBar;
                 developingBarPv = developingBarVolume = 0;
                 developingBarBucketPrice = double.NaN;
-                developingBarInRth = barInRth;
-                if (barInRth && barEt.Date != rthAnchorDate)
-                {
-                    rthAnchorDate = barEt.Date;
-                    rthCumPv = rthCumVol = 0;
-                }
             }
             else
             {
@@ -783,6 +780,13 @@ namespace NinjaTrader.NinjaScript.Indicators
                     RemoveProfileVolume(sessionProfile, developingBarBucketPrice, developingBarVolume);
                     RemoveProfileVolume(weeklyProfile, developingBarBucketPrice, developingBarVolume);
                 }
+            }
+
+            developingBarInRth = barInRth;
+            if (barInRth && barEt.Date != rthAnchorDate)
+            {
+                rthAnchorDate = barEt.Date;
+                rthCumPv = rthCumVol = 0;
             }
 
             sessionCumPv += barPv;

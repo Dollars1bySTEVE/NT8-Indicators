@@ -72,6 +72,11 @@ class MasterInstrument
 }
 class InstrumentStub { public MasterInstrument MasterInstrument = new MasterInstrument(); }
 static class Connection { public static object PlaybackConnection; }
+namespace NinjaTrader.Core
+{
+    class GeneralOptionsStub { public TimeZoneInfo TimeZoneInfo; }
+    static class Globals { public static GeneralOptionsStub GeneralOptions; }
+}
 class Series<T>
 {
     public T Last;
@@ -159,7 +164,7 @@ class LiquidityPulse : IndicatorStub
         logs.Add(kind); details.Add(detail); logTimes.Add(time);
     }
     // Primary-bar inputs for the reference/profile/VWAP update path.
-    static readonly TimeZoneInfo EasternTz = TimeZoneInfo.Local;
+    static readonly TimeZoneInfo EasternTz = TimeZoneInfo.FindSystemTimeZoneById("Eastern Standard Time");
     DateTime[] Time = new DateTime[1];
     double[] Open = new double[1], High = new double[1], Low = new double[1], Close = new double[1], Volume = new double[1];
     int CurrentBar = -1, ValueAreaPercent = 70;
@@ -901,6 +906,7 @@ class LiquidityPulse : IndicatorStub
             "Secondary callbacks cannot add interaction trades or new episodes");
 
         // Session VWAP follows the ETH session overnight and an RTH-only anchor from 9:30 to 16:00 ET.
+        NinjaTrader.Core.Globals.GeneralOptions = new NinjaTrader.Core.GeneralOptionsStub { TimeZoneInfo = EasternTz };
         lp = new LiquidityPulse { sessionVwapModeSeries = new Series<int>() };
         DateTime day = new DateTime(2026, 12, 15);
         lp.PrimaryTick(day.AddHours(18).AddMinutes(1), 100, 10, true, true);
@@ -922,6 +928,39 @@ class LiquidityPulse : IndicatorStub
         lp.PrimaryTick(day.AddDays(2).AddHours(9).AddMinutes(31), 500, 10, true, false);
         Check(lp.sessionVwapModeSeries[0] == 1 && lp.sessionVwapSeries[0] == 500,
             "Each trading day starts a fresh RTH VWAP");
+
+        NinjaTrader.Core.Globals.GeneralOptions.TimeZoneInfo = TimeZoneInfo.FindSystemTimeZoneById("Central Standard Time");
+        lp = new LiquidityPulse { sessionVwapModeSeries = new Series<int>() };
+        lp.PrimaryTick(DateTime.SpecifyKind(day.AddHours(8).AddMinutes(31), DateTimeKind.Utc), 100, 10, true, true);
+        Check(lp.sessionVwapModeSeries[0] == 1 && lp.rthAnchorDate == day,
+            "Bar timestamps use NinjaTrader's configured Central zone rather than their kind or the PC zone");
+        lp.PrimaryTick(day.AddHours(15).AddMinutes(1), 200, 10, true, false);
+        Check(lp.sessionVwapModeSeries[0] == 0 && lp.sessionVwapSeries[0] == 150,
+            "Central-zone timestamps switch to ETH after 16:00 Eastern");
+
+        NinjaTrader.Core.Globals.GeneralOptions.TimeZoneInfo = EasternTz;
+        lp = new LiquidityPulse { sessionVwapModeSeries = new Series<int>() };
+        lp.PrimaryTick(day.AddHours(10), 50, 10, true, true);
+        lp.PrimaryTick(day.AddDays(1).AddHours(9).AddMinutes(29).AddSeconds(59), 100, 5, true, false);
+        Check(lp.sessionVwapModeSeries[0] == 0, "A developing bar before 9:30 remains ETH");
+        lp.PrimaryTick(day.AddDays(1).AddHours(9).AddMinutes(30).AddSeconds(1), 200, 10, false, false);
+        Check(lp.sessionVwapModeSeries[0] == 1 && lp.sessionVwapSeries[0] == 200
+            && lp.rthAnchorDate == day.AddDays(1) && lp.rthCumVol == 10 && lp.sessionCumVol == 20,
+            "A developing bar entering RTH resets the daily anchor and replaces its ETH contribution");
+        lp.PrimaryTick(day.AddDays(1).AddHours(15).AddMinutes(59).AddSeconds(59), 300, 5, true, false);
+        Check(lp.sessionVwapModeSeries[0] == 1 && lp.rthCumVol == 15,
+            "A developing bar before 16:00 contributes to RTH");
+        lp.PrimaryTick(day.AddDays(1).AddHours(16).AddSeconds(1), 400, 10, false, false);
+        Check(lp.sessionVwapModeSeries[0] == 0 && lp.sessionVwapSeries[0] == 650.0 / 3.0
+            && lp.rthCumVol == 10 && lp.rthCumPv == 2000 && lp.sessionCumVol == 30,
+            "A developing bar leaving RTH removes its old contribution and uses the ETH VWAP");
+        var reloaded = new LiquidityPulse { sessionVwapModeSeries = new Series<int>(), State = State.Historical };
+        reloaded.PrimaryTick(day.AddHours(10), 50, 10, true, true);
+        reloaded.PrimaryTick(day.AddDays(1).AddHours(9).AddMinutes(30).AddSeconds(1), 200, 10, true, false);
+        reloaded.PrimaryTick(day.AddDays(1).AddHours(16).AddSeconds(1), 400, 10, true, false);
+        Check(reloaded.sessionVwapSeries[0] == lp.sessionVwapSeries[0]
+            && reloaded.rthCumPv == lp.rthCumPv && reloaded.rthCumVol == lp.rthCumVol,
+            "Developing-bar boundary crossings agree with reloaded historical bars");
         Console.WriteLine(assertions + " behavioral assertions passed.");
     }
 }
