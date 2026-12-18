@@ -373,6 +373,14 @@ namespace NinjaTrader.NinjaScript.Indicators
         private double sessionCumVol;
         private double weeklyCumPv;
         private double weeklyCumVol;
+        private double rthCumPv;
+        private double rthCumVol;
+        private DateTime rthAnchorDate = DateTime.MinValue;
+        private bool developingBarInRth;
+        private double currentSessionVwap = double.NaN;
+        private Series<int> sessionVwapModeSeries;
+        private static readonly TimeSpan RthVwapStart = new TimeSpan(9, 30, 0);
+        private static readonly TimeSpan RthVwapEnd = new TimeSpan(16, 0, 0);
         private int developingBarIndex = -1;
         private double developingBarPv;
         private double developingBarVolume;
@@ -573,6 +581,7 @@ namespace NinjaTrader.NinjaScript.Indicators
                 swingConfirm = Swing(BarsArray[2], SwingStrength);
                 biasSeries = new Series<int>(this, MaximumBarsLookBack.Infinite);
                 sessionVwapSeries = new Series<double>(this, MaximumBarsLookBack.Infinite);
+                sessionVwapModeSeries = new Series<int>(this, MaximumBarsLookBack.Infinite);
                 weeklyVwapSeries = new Series<double>(this, MaximumBarsLookBack.Infinite);
                 sessionIterator = new SessionIterator(Bars);
             }
@@ -742,6 +751,13 @@ namespace NinjaTrader.NinjaScript.Indicators
             double typicalPrice = (High[0] + Low[0] + Close[0]) / 3.0;
             double bucketPrice = Instrument.MasterInstrument.RoundToTickSize(typicalPrice);
             double barPv = typicalPrice * barVolume;
+            // Bars are stamped at their close, so the first RTH bar ends after 9:30 ET.
+            TimeZoneInfo sourceZone = NinjaTrader.Core.Globals.GeneralOptions != null
+                ? NinjaTrader.Core.Globals.GeneralOptions.TimeZoneInfo : null;
+            DateTime barEt = TimeZoneInfo.ConvertTime(DateTime.SpecifyKind(barTime, DateTimeKind.Unspecified),
+                sourceZone ?? TimeZoneInfo.Local, EasternTz);
+            bool barInRth = barEt.DayOfWeek != DayOfWeek.Saturday && barEt.DayOfWeek != DayOfWeek.Sunday
+                && barEt.TimeOfDay > RthVwapStart && barEt.TimeOfDay <= RthVwapEnd;
             if (CurrentBar != developingBarIndex)
             {
                 developingBarIndex = CurrentBar;
@@ -750,6 +766,11 @@ namespace NinjaTrader.NinjaScript.Indicators
             }
             else
             {
+                if (developingBarInRth)
+                {
+                    rthCumPv -= developingBarPv;
+                    rthCumVol -= developingBarVolume;
+                }
                 sessionCumPv -= developingBarPv;
                 sessionCumVol -= developingBarVolume;
                 weeklyCumPv -= developingBarPv;
@@ -761,11 +782,27 @@ namespace NinjaTrader.NinjaScript.Indicators
                 }
             }
 
+            developingBarInRth = barInRth;
+            if (barInRth && barEt.Date != rthAnchorDate)
+            {
+                rthAnchorDate = barEt.Date;
+                rthCumPv = rthCumVol = 0;
+            }
+
             sessionCumPv += barPv;
             sessionCumVol += barVolume;
             weeklyCumPv += barPv;
             weeklyCumVol += barVolume;
-            sessionVwapSeries[0] = sessionCumVol > 0 ? sessionCumPv / sessionCumVol : double.NaN;
+            if (developingBarInRth)
+            {
+                rthCumPv += barPv;
+                rthCumVol += barVolume;
+            }
+            double ethVwap = sessionCumVol > 0 ? sessionCumPv / sessionCumVol : double.NaN;
+            bool useRthVwap = developingBarInRth && rthCumVol > 0;
+            currentSessionVwap = useRthVwap ? rthCumPv / rthCumVol : ethVwap;
+            sessionVwapSeries[0] = currentSessionVwap;
+            sessionVwapModeSeries[0] = useRthVwap ? 1 : 0;
             weeklyVwapSeries[0] = weeklyCumVol > 0 ? weeklyCumPv / weeklyCumVol : double.NaN;
             AddProfileVolume(sessionProfile, bucketPrice, barVolume);
             AddProfileVolume(weeklyProfile, bucketPrice, barVolume);
@@ -984,12 +1021,20 @@ namespace NinjaTrader.NinjaScript.Indicators
         {
             if (State != State.Realtime)
                 return;
+            TriggerCustomEvent(OnFeedRefresh, 0, null);
+        }
+
+        private void OnFeedRefresh(object state)
+        {
+            if (State != State.Realtime)
+                return;
             // Live feeds advance the event clock by elapsed wall time so grace expiry and
             // maintenance/early-close boundaries are handled without new events; Playback stays on event time.
             if (Connection.PlaybackConnection == null && Interlocked.Read(ref eventTimeBinary) != 0)
             {
                 lock (bookLock)
-                    RunDetectionLocked(AdvanceClockLocked(TimerNow()), false);
+                    if (State == State.Realtime)
+                        RunDetectionLocked(AdvanceClockLocked(TimerNow()), false);
             }
             ThrottledForceRefresh();
         }
@@ -998,9 +1043,14 @@ namespace NinjaTrader.NinjaScript.Indicators
         {
             if (State != State.Realtime)
                 return;
+            TriggerCustomEvent(OnTrailingDetectionEvent, 0, null);
+        }
+
+        private void OnTrailingDetectionEvent(object state)
+        {
             lock (bookLock)
             {
-                if (!pendingDetection)
+                if (State != State.Realtime || !pendingDetection)
                     return;
                 RunDetectionLocked(AdvanceClockLocked(TimerNow()), true);
             }
@@ -2692,7 +2742,7 @@ namespace NinjaTrader.NinjaScript.Indicators
             AddKeyLevelCandidate(price, weeklyPoc, "W-POC", maxDistance, ref bestName, ref bestDistance);
             AddKeyLevelCandidate(price, weeklyVah, "W-VAH", maxDistance, ref bestName, ref bestDistance);
             AddKeyLevelCandidate(price, weeklyVal, "W-VAL", maxDistance, ref bestName, ref bestDistance);
-            AddKeyLevelCandidate(price, sessionCumVol > 0 ? sessionCumPv / sessionCumVol : double.NaN,
+            AddKeyLevelCandidate(price, currentSessionVwap,
                 "S-VWAP", maxDistance, ref bestName, ref bestDistance);
             AddKeyLevelCandidate(price, weeklyCumVol > 0 ? weeklyCumPv / weeklyCumVol : double.NaN,
                 "W-VWAP", maxDistance, ref bestName, ref bestDistance);
@@ -2746,7 +2796,7 @@ namespace NinjaTrader.NinjaScript.Indicators
                 case "W-POC": return weeklyPoc;
                 case "W-VAH": return weeklyVah;
                 case "W-VAL": return weeklyVal;
-                case "S-VWAP": return sessionCumVol > 0 ? sessionCumPv / sessionCumVol : double.NaN;
+                case "S-VWAP": return currentSessionVwap;
                 case "W-VWAP": return weeklyCumVol > 0 ? weeklyCumPv / weeklyCumVol : double.NaN;
                 default: return double.NaN;
             }
@@ -3586,7 +3636,7 @@ namespace NinjaTrader.NinjaScript.Indicators
                 if (ShowWeeklyVah) RenderLevel(chartControl, chartScale, weeklyVah, "Weekly VAH", "weeklyVah", ProfileLineWidth, profileStrokeStyle);
                 if (ShowWeeklyVal) RenderLevel(chartControl, chartScale, weeklyVal, "Weekly VAL", "weeklyVal", ProfileLineWidth, profileStrokeStyle);
             }
-            if (ShowSessionVwap) RenderSeriesLine(chartControl, chartScale, sessionVwapSeries, "sessionVwap", ProfileLineWidth, profileStrokeStyle, firstBar, lastBar, "Session VWAP");
+            if (ShowSessionVwap) RenderSeriesLine(chartControl, chartScale, sessionVwapSeries, "sessionVwap", ProfileLineWidth, profileStrokeStyle, firstBar, lastBar, "ETH VWAP", sessionVwapModeSeries, "RTH VWAP");
             if (ShowWeeklyVwap) RenderSeriesLine(chartControl, chartScale, weeklyVwapSeries, "weeklyVwap", ProfileLineWidth, profileStrokeStyle, firstBar, lastBar, "Weekly VWAP");
         }
 
@@ -3606,7 +3656,8 @@ namespace NinjaTrader.NinjaScript.Indicators
 
         private void RenderSeriesLine(ChartControl chartControl, ChartScale chartScale,
             Series<double> series, string brushKey, float width, StrokeStyle style,
-            int firstBar, int lastBar, string label)
+            int firstBar, int lastBar, string label,
+            Series<int> modeSeries = null, string modeOneLabel = null)
         {
             SharpDX.Direct2D1.SolidColorBrush brush;
             if (series == null || !levelBrushes.TryGetValue(brushKey, out brush) || brush == null)
@@ -3615,6 +3666,7 @@ namespace NinjaTrader.NinjaScript.Indicators
             float lastX = 0;
             float lastY = 0;
             double lastValue = double.NaN;
+            int lastMode = int.MinValue;
             for (int bar = firstBar; bar <= lastBar; bar++)
             {
                 double value = series.GetValueAt(bar);
@@ -3623,6 +3675,10 @@ namespace NinjaTrader.NinjaScript.Indicators
                     hasSegment = false;
                     continue;
                 }
+                int mode = modeSeries != null ? modeSeries.GetValueAt(bar) : 0;
+                // Don't connect the ETH and RTH VWAPs across the switch.
+                if (mode != lastMode)
+                    hasSegment = false;
                 float x = chartControl.GetXByBarIndex(ChartBars, bar);
                 float y = chartScale.GetYByValue(value);
                 if (hasSegment)
@@ -3631,7 +3687,10 @@ namespace NinjaTrader.NinjaScript.Indicators
                 lastX = x;
                 lastY = y;
                 lastValue = value;
+                lastMode = mode;
             }
+            if (modeSeries != null && lastMode == 1 && modeOneLabel != null)
+                label = modeOneLabel;
             if (ShowLevelLabels && IsRenderablePrice(lastValue))
                 RenderRightLabel(chartControl, chartScale, lastValue, label, brush);
         }
